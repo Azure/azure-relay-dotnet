@@ -192,6 +192,9 @@
   <data name="TimeoutMustBeNonNegative" xml:space="preserve">
     <value>Argument {0} must be a non-negative timeout value. The provided value was {1}.</value>
   </data>
+  <data name="ReconnectHandshakeTimeout" xml:space="preserve">
+    <value>The listener reconnect WebSocket handshake timed out.</value>
+  </data>
   <data name="TimeoutMustBePositive" xml:space="preserve">
     <value>Argument {0} must be a positive timeout value. The provided value was {1}.</value>
   </data>
