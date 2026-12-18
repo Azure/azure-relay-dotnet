@@ -619,6 +619,15 @@ namespace Microsoft.Azure.Relay {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to The listener reconnect WebSocket handshake timed out..
+        /// </summary>
+        internal static string ReconnectHandshakeTimeout {
+            get {
+                return ResourceManager.GetString("ReconnectHandshakeTimeout", resourceCulture);
+            }
+        }
+
+        /// <summary>
         ///   Looks up a localized string similar to Argument {0} must be a non-negative timeout value. The provided value was {1}..
         /// </summary>
         internal static string TimeoutMustBeNonNegative {
