@@ -711,6 +711,13 @@ namespace Microsoft.Azure.Relay
             internal async Task SendCommandAndStreamAsync(ListenerCommand command, Stream stream, CancellationToken cancelToken)
             {
                 Task<WebSocket> connectTask = this.EnsureConnectTask();
+                if (!connectTask.IsCompleted && cancelToken.CanBeCanceled)
+                {
+                    // Cancel only this send's wait, not the receive pump's shared reconnect.
+                    await WaitForCompletionOrCancellationAsync(connectTask, cancelToken).ConfigureAwait(false);
+                    cancelToken.ThrowIfCancellationRequested();
+                }
+
                 var webSocket = await connectTask.ConfigureAwait(false);
 
                 using (await this.sendAsyncLock.LockAsync(cancelToken).ConfigureAwait(false))
@@ -756,6 +763,7 @@ namespace Microsoft.Azure.Relay
                 bool isReconnect = !openCancellationToken.HasValue;
                 CancellationToken cancellationToken = openCancellationToken ?? this.shutdownCancellationSource.Token;
                 var webSocket = this.listener.ClientWebSocketFactory.Create();
+                Task abandonedHandshake = null;
                 bool succeeded = false;
                 try
                 {
@@ -789,7 +797,22 @@ namespace Microsoft.Azure.Relay
 
                     if (isReconnect)
                     {
-                        await this.ReconnectWebSocketAsync(webSocket, webSocketUri, cancellationToken).ConfigureAwait(false);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                        {
+                            deadline.CancelAfter(TimeoutHelper.ToMilliseconds(this.listener.OperationTimeout));
+                            Task handshake = webSocket.ConnectAsync(webSocketUri, deadline.Token);
+                            await WaitForCompletionOrCancellationAsync(handshake, deadline.Token).ConfigureAwait(false);
+                            if (deadline.IsCancellationRequested)
+                            {
+                                abandonedHandshake = handshake;
+                                cancellationToken.ThrowIfCancellationRequested();
+                                throw new TimeoutException(this.listener.TrackingContext.EnsureTrackableMessage(SR.ReconnectHandshakeTimeout));
+                            }
+
+                            await handshake.ConfigureAwait(false);
+                        }
+
                         cancellationToken.ThrowIfCancellationRequested();
                         this.listener.ThrowIfDisposed();
                     }
@@ -813,38 +836,40 @@ namespace Microsoft.Azure.Relay
                 {
                     if (isReconnect && !succeeded)
                     {
-                        try
-                        {
-                            webSocket.WebSocket?.Dispose();
-                        }
-                        catch (Exception e) when (!Fx.IsFatal(e))
-                        {
-                            RelayEventSource.Log.HandledExceptionAsWarning(this.listener, e);
-                        }
+                        this.DisposeFailedReconnectAsync(webSocket, abandonedHandshake).Fork(this.listener);
                     }
                 }
             }
 
-            async Task ReconnectWebSocketAsync(IClientWebSocket webSocket, Uri uri, CancellationToken shutdownToken)
+            static async Task WaitForCompletionOrCancellationAsync(Task task, CancellationToken token)
             {
-                shutdownToken.ThrowIfCancellationRequested();
-                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
+                var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (token.Register(() => canceled.TrySetResult(true)))
                 {
-                    var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    using (deadline.Token.Register(() => canceled.TrySetResult(true)))
-                    {
-                        deadline.CancelAfter(this.listener.OperationTimeout);
-                        Task handshake = webSocket.ConnectAsync(uri, deadline.Token);
-                        await Task.WhenAny(handshake, canceled.Task).ConfigureAwait(false);
-                        if (deadline.IsCancellationRequested)
-                        {
-                            // A custom transport may finish after cancellation; it must not publish Online.
-                            handshake.Fork(this.listener);
-                            shutdownToken.ThrowIfCancellationRequested();
-                            throw new TimeoutException(this.listener.TrackingContext.EnsureTrackableMessage(SR.ReconnectHandshakeTimeout));
-                        }
+                    await Task.WhenAny(task, canceled.Task).ConfigureAwait(false);
+                }
+            }
 
-                        await handshake.ConfigureAwait(false);
+            async Task DisposeFailedReconnectAsync(IClientWebSocket client, Task abandonedHandshake)
+            {
+                WebSocket socket = null;
+                try
+                {
+                    socket = client.WebSocket;
+                    socket?.Dispose();
+                }
+                catch (Exception e) when (!Fx.IsFatal(e))
+                {
+                    RelayEventSource.Log.HandledExceptionAsWarning(this.listener, e);
+                }
+
+                if (abandonedHandshake != null)
+                {
+                    await abandonedHandshake.ConfigureAwait(false);
+                    // Some transports expose their socket only after a successful handshake.
+                    if (socket == null)
+                    {
+                        client.WebSocket?.Dispose();
                     }
                 }
             }

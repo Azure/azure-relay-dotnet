@@ -8,39 +8,40 @@ namespace Microsoft.Azure.Relay.UnitTests
     using System.Net;
     using System.Net.Http;
     using System.Net.WebSockets;
+    using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
     using Xunit;
 
     public class ListenerReconnectTests
     {
-        [Fact]
-        public async Task ReconnectTimeoutDisposesTransportAndRetries()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReconnectTimeoutDisposesTransportAndRetries(bool exposeSocketLate)
         {
             var initial = new TestSocket();
-            var stalled = new TestSocket(pending: true);
+            var stalled = new TestSocket(pending: true) { ExposeSocketLate = exposeSocketLate };
             var retry = new TestSocket();
             var factory = new TestSocketFactory(initial, stalled, retry);
             var listener = CreateListener(TimeSpan.FromMilliseconds(200), factory);
-            var reconnected = Signal();
             Exception reconnectError = null;
             int onlineCount = 0;
             listener.Connecting += (sender, args) => reconnectError = listener.LastError;
-            listener.Online += (sender, args) =>
-            {
-                if (Interlocked.Increment(ref onlineCount) == 2)
-                {
-                    reconnected.TrySetResult(true);
-                }
-            };
+            listener.Online += (sender, args) => Interlocked.Increment(ref onlineCount);
 
             await listener.OpenAsync();
             try
             {
                 initial.Drop();
-                await WithTestTimeout(reconnected.Task);
+                await WithTestTimeout(retry.Receiving.Task);
                 await WithTestTimeout(stalled.Canceled.Task);
-                Assert.True(stalled.Disposed);
+                if (exposeSocketLate)
+                {
+                    stalled.CompleteHandshake();
+                }
+
+                await WithTestTimeout(stalled.Disposed.Task);
                 Assert.IsType<TimeoutException>(reconnectError);
                 Assert.True(listener.IsOnline);
                 Assert.Equal(3, factory.AttemptCount);
@@ -52,6 +53,59 @@ namespace Microsoft.Azure.Relay.UnitTests
             }
 
             Assert.Equal(2, onlineCount);
+        }
+
+        [Fact]
+        public async Task ResponseWriteTimeoutDoesNotCancelSharedReconnect()
+        {
+            var initial = new TestSocket
+            {
+                FirstMessage = "{\"request\":{\"address\":\"wss://localhost/\",\"id\":\"1\",\"method\":\"GET\",\"requestTarget\":\"/\",\"body\":false}}"
+            };
+            var pending = new TestSocket(pending: true);
+            var listener = CreateListener(TimeSpan.FromSeconds(30), new TestSocketFactory(initial, pending));
+            var send = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.RequestHandler = context =>
+            {
+                context.Response.OutputStream.WriteTimeout = 100;
+                listener.Connecting += (s, e) => send.TrySetResult(context.Response.CloseAsync());
+                initial.Drop();
+            };
+
+            await listener.OpenAsync();
+            try
+            {
+                await WithTestTimeout(pending.Started.Task);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WithTestTimeout(send.Task.Unwrap()));
+                Assert.False(pending.Canceled.Task.IsCompleted);
+                pending.CompleteHandshake();
+                await WithTestTimeout(pending.Receiving.Task);
+            }
+            finally
+            {
+                pending.CompleteHandshake();
+                await WithTestTimeout(listener.CloseAsync());
+            }
+        }
+
+        [Fact]
+        public async Task ReconnectSupportsInfiniteOperationTimeout()
+        {
+            var initial = new TestSocket();
+            var retry = new TestSocket();
+            var listener = CreateListener(TimeSpan.MaxValue, new TestSocketFactory(initial, retry));
+
+            await listener.OpenAsync(CancellationToken.None);
+            try
+            {
+                initial.Drop();
+                await WithTestTimeout(retry.Receiving.Task);
+                Assert.True(listener.IsOnline);
+            }
+            finally
+            {
+                await WithTestTimeout(listener.CloseAsync(CancellationToken.None));
+            }
         }
 
         [Fact]
@@ -70,7 +124,7 @@ namespace Microsoft.Azure.Relay.UnitTests
                 await WithTestTimeout(listener.CloseAsync());
                 await WithTestTimeout(stalled.Canceled.Task);
 
-                Assert.True(stalled.Disposed);
+                Assert.True(stalled.Disposed.Task.IsCompleted);
                 Assert.False(listener.IsOnline);
                 Assert.Equal(2, factory.AttemptCount);
             }
@@ -164,16 +218,19 @@ namespace Microsoft.Azure.Relay.UnitTests
 
             public TaskCompletionSource<bool> Started { get; } = Signal();
             public TaskCompletionSource<bool> Canceled { get; } = Signal();
-            public bool Disposed { get; private set; }
+            public TaskCompletionSource<bool> Receiving { get; } = Signal();
+            public TaskCompletionSource<bool> Disposed { get; } = Signal();
+            public bool ExposeSocketLate { get; set; }
+            public string FirstMessage { get; set; }
             public IWebProxy Proxy { get; set; }
             public TimeSpan KeepAliveInterval { get; set; }
             public IClientWebSocketOptions Options => this;
             public HttpResponseMessage Response => null;
-            public WebSocket WebSocket => this;
+            public WebSocket WebSocket => this.ExposeSocketLate && !this.handshake.Task.IsCompleted ? null : this;
             public override WebSocketCloseStatus? CloseStatus => null;
             public override string CloseStatusDescription => null;
             public override string SubProtocol => null;
-            public override WebSocketState State => this.Disposed ? WebSocketState.Closed : WebSocketState.Open;
+            public override WebSocketState State => this.Disposed.Task.IsCompleted ? WebSocketState.Closed : WebSocketState.Open;
 
             public async Task ConnectAsync(Uri uri, CancellationToken cancellationToken)
             {
@@ -194,7 +251,7 @@ namespace Microsoft.Azure.Relay.UnitTests
             public void CompleteHandshake() => this.handshake.TrySetResult(true);
             public void Drop() => this.receive.TrySetException(new WebSocketException(WebSocketError.ConnectionClosedPrematurely));
             public override void Abort() => this.Dispose();
-            public override void Dispose() => this.Disposed = true;
+            public override void Dispose() => this.Disposed.TrySetResult(true);
             public void AddSubProtocol(string subProtocol) { }
             public void SetBuffer(int receiveBufferSize, int sendBufferSize) { }
             public void SetRequestHeader(string name, string value) { }
@@ -207,7 +264,19 @@ namespace Microsoft.Azure.Relay.UnitTests
                 return Task.CompletedTask;
             }
 
-            public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken) => this.receive.Task;
+            public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+            {
+                this.Receiving.TrySetResult(true);
+                if (this.FirstMessage != null)
+                {
+                    int count = Encoding.UTF8.GetBytes(this.FirstMessage, 0, this.FirstMessage.Length, buffer.Array, buffer.Offset);
+                    this.FirstMessage = null;
+                    return Task.FromResult(new WebSocketReceiveResult(count, WebSocketMessageType.Text, true));
+                }
+
+                return this.receive.Task;
+            }
+
             public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool endOfMessage, CancellationToken cancellationToken) =>
                 throw new NotSupportedException();
         }
